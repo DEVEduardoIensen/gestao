@@ -3,7 +3,7 @@
  * Clean, High-Performance Management for Raffles, Store Credit (Vales), Prize Winner Sorter, Prize Exchanges, Fishing Agenda (Eldorado Lake) & Employee Days
  */
 
-const CURRENT_APP_VERSION = '2.9.17';
+const CURRENT_APP_VERSION = '2.9.18';
 window.CURRENT_APP_VERSION = CURRENT_APP_VERSION;
 
 function syncAppVersionDisplay() {
@@ -44,6 +44,17 @@ let appData = {
   instagramPosts: [],
   boletos: []
 };
+if (typeof window !== 'undefined') {
+  try {
+    Object.defineProperty(window, 'appData', {
+      get() { return appData; },
+      set(val) { appData = val; },
+      configurable: true
+    });
+  } catch (e) {
+    window.appData = appData;
+  }
+}
 
 // UI State
 let activeRaffleId = null;
@@ -205,6 +216,44 @@ function stripBoletoHeavyFieldsForCloud(boletos) {
 }
 window.stripBoletoHeavyFieldsForCloud = stripBoletoHeavyFieldsForCloud;
 
+// Helper: normaliza o título/referência da ação para comparação (unifica º/° e espaços)
+function normalizeRaffleRefKey(ref) {
+  return String(ref || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[º°]/g, '°')
+    .replace(/\s+/g, ' ');
+}
+
+// Helper: prioriza o registro canônico (entregue/agendado/trocado/com baixas) ao resolver duplicatas
+function getValeCanonicalPriority(vale) {
+  if (!vale || typeof vale !== 'object') return -1;
+  let score = 0;
+  if (vale.status === 'delivered' || vale.status === 'completed' || vale.status === 'scheduled') score += 100;
+  else if (vale.status === 'active' || vale.status === 'pending_schedule') score += 50;
+  if (vale.deliveredAt) score += 20;
+  if (vale.exchangedItem) score += 20;
+  if (Array.isArray(vale.transactions) && vale.transactions.length > 0) score += 30 + vale.transactions.length;
+  if (vale.customerPhone) score += 5;
+  return score;
+}
+
+// Helper: extrai a colocação (1º, 2º, ..., 10º) de um registro de Vales & Prêmios sem depender de Cota #
+function extractValePrizePosition(vale) {
+  if (!vale || typeof vale !== 'object') return null;
+  const desc = (vale.description || '').trim();
+  const matchPos = desc.match(/^(\d+)\s*[º°]/);
+  if (matchPos) {
+    const parsed = parseInt(matchPos[1], 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  if (vale.prizePosition !== undefined && vale.prizePosition !== null && vale.prizePosition !== '') {
+    const parsed = parseInt(vale.prizePosition, 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
 // Initialize Application on DOM Ready
 function sanitizeAppData(data) {
   if (!data || typeof data !== 'object') data = {};
@@ -231,20 +280,28 @@ function sanitizeAppData(data) {
   if (!Array.isArray(data.valesAndPrizes)) {
     data.valesAndPrizes = (typeof INITIAL_SAMPLE_DATA !== 'undefined' && Array.isArray(INITIAL_SAMPLE_DATA.valesAndPrizes)) ? INITIAL_SAMPLE_DATA.valesAndPrizes : [];
   } else {
-    // Deduplicação de segurança: preserva apenas um registro único por prêmio de cada ação
-    const seenPrizes = new Set();
-    data.valesAndPrizes = data.valesAndPrizes.filter(v => {
-      if (!v) return false;
-      const ref = (v.raffleRef || '').trim().toUpperCase();
-      const desc = (v.description || '').trim();
-      const matchPos = desc.match(/^(\d+)º/);
-      if (ref && matchPos) {
-        const key = `${ref}::${matchPos[1]}º`;
-        if (seenPrizes.has(key)) return false;
-        seenPrizes.add(key);
+    // Deduplicação de segurança: preserva um registro único por colocação de cada ação,
+    // priorizando registros já entregues/agendados/trocados ou com transações registradas
+    const seenIndexByKey = new Map();
+    const deduped = [];
+    for (const v of data.valesAndPrizes) {
+      if (!v) continue;
+      const ref = normalizeRaffleRefKey(v.raffleRef);
+      const pos = extractValePrizePosition(v);
+      if (ref && pos !== null) {
+        const key = `${ref}::${pos}`;
+        if (seenIndexByKey.has(key)) {
+          const existingIdx = seenIndexByKey.get(key);
+          if (getValeCanonicalPriority(v) > getValeCanonicalPriority(deduped[existingIdx])) {
+            deduped[existingIdx] = v;
+          }
+          continue;
+        }
+        seenIndexByKey.set(key, deduped.length);
       }
-      return true;
-    });
+      deduped.push(v);
+    }
+    data.valesAndPrizes = deduped;
   }
   if (!Array.isArray(data.eduardoWorkDays)) {
     data.eduardoWorkDays = (typeof INITIAL_SAMPLE_DATA !== 'undefined' && Array.isArray(INITIAL_SAMPLE_DATA.eduardoWorkDays)) ? INITIAL_SAMPLE_DATA.eduardoWorkDays : [];
@@ -486,7 +543,7 @@ window.mergeRemoteData = async function(remoteData) {
   const orgId = (window.authManager && window.authManager.getOrganizationId()) || localStorage.getItem('ELDORADO_ACTIVE_ORG_ID') || (typeof SUPABASE_CONFIG !== 'undefined' ? SUPABASE_CONFIG.DEFAULT_ORG_ID : null);
 
   if (remoteData.raffles || remoteData.valesAndPrizes || remoteData.fishingBookings || remoteData.ranchoBookings || remoteData.eduardoWorkDays || remoteData.settings) {
-    // Preserva boletos e instagramPosts locais caso o sync leve tenha omitido as chaves pesadas
+    // Preserva boletos, instagramPosts e coleções locais caso alguma consulta remota tenha sido omitida ou falhado parcialmente
     const mergedInput = {
       ...remoteData,
       settings: {
@@ -494,6 +551,21 @@ window.mergeRemoteData = async function(remoteData) {
         ...(remoteData.settings || {})
       }
     };
+    if (!Array.isArray(mergedInput.raffles) && remoteData.raffles === undefined && appData && Array.isArray(appData.raffles)) {
+      mergedInput.raffles = appData.raffles;
+    }
+    if (!Array.isArray(mergedInput.valesAndPrizes) && remoteData.valesAndPrizes === undefined && appData && Array.isArray(appData.valesAndPrizes)) {
+      mergedInput.valesAndPrizes = appData.valesAndPrizes;
+    }
+    if (!Array.isArray(mergedInput.fishingBookings) && remoteData.fishingBookings === undefined && appData && Array.isArray(appData.fishingBookings)) {
+      mergedInput.fishingBookings = appData.fishingBookings;
+    }
+    if (!Array.isArray(mergedInput.ranchoBookings) && remoteData.ranchoBookings === undefined && appData && Array.isArray(appData.ranchoBookings)) {
+      mergedInput.ranchoBookings = appData.ranchoBookings;
+    }
+    if (!Array.isArray(mergedInput.eduardoWorkDays) && remoteData.eduardoWorkDays === undefined && appData && Array.isArray(appData.eduardoWorkDays)) {
+      mergedInput.eduardoWorkDays = appData.eduardoWorkDays;
+    }
     if (!Array.isArray(mergedInput.instagramPosts) && (!remoteData.settings || remoteData.settings.instagramPosts === undefined)) {
       if (appData && Array.isArray(appData.instagramPosts) && appData.instagramPosts.length > 0) {
         mergedInput.instagramPosts = appData.instagramPosts;
@@ -560,12 +632,27 @@ window.mergeRemoteData = async function(remoteData) {
               }
             }
             // 2. Preservar Vales & Prêmios Modificados Localmente
-            else if (op.type === 'UPDATE_VALE' && Array.isArray(sanitized.valesAndPrizes)) {
-              const idx = sanitized.valesAndPrizes.findIndex(v => v.id === op.payload.id);
+            else if ((op.type === 'UPDATE_VALE' || op.type === 'CREATE_VALE') && Array.isArray(sanitized.valesAndPrizes)) {
+              const idx = sanitized.valesAndPrizes.findIndex(v => String(v.id) === String(op.payload.id));
               if (idx >= 0) sanitized.valesAndPrizes[idx] = { ...sanitized.valesAndPrizes[idx], ...op.payload };
               else sanitized.valesAndPrizes.unshift(op.payload);
             } else if (op.type === 'DELETE_VALE' && Array.isArray(sanitized.valesAndPrizes)) {
-              sanitized.valesAndPrizes = sanitized.valesAndPrizes.filter(v => v.id !== op.payload.id);
+              sanitized.valesAndPrizes = sanitized.valesAndPrizes.filter(v => String(v.id) !== String(op.payload.id));
+            } else if (op.type === 'ADD_VALE_TRANSACTION' && Array.isArray(sanitized.valesAndPrizes)) {
+              const targetVale = sanitized.valesAndPrizes.find(v => String(v.id) === String(op.payload.valeId));
+              if (targetVale) {
+                if (!Array.isArray(targetVale.transactions)) targetVale.transactions = [];
+                if (!targetVale.transactions.some(t => String(t.id) === String(op.payload.id))) {
+                  targetVale.transactions.unshift({
+                    id: op.payload.id,
+                    date: op.payload.date,
+                    item: op.payload.item,
+                    amount: parseFloat(op.payload.amount) || 0,
+                    remainingBalance: parseFloat(op.payload.remainingBalance) || 0,
+                    registeredBy: op.payload.registeredBy
+                  });
+                }
+              }
             }
             // 3. Preservar Agendamentos de Pesca Modificados Localmente
             else if (op.type === 'BOOK_FISHING' && Array.isArray(sanitized.fishingBookings)) {
@@ -3009,15 +3096,21 @@ async function assignPrizeWinner() {
     entryNotes = "Aguardando retirada do prêmio físico na loja";
   }
 
-  // ANTI-DUPLICAÇÃO: Procura se já existe um registro deste prêmio desta ação em Vales e Prêmios
-  const existingIndex = (appData.valesAndPrizes || []).findIndex(v => {
-    if ((v.raffleRef || '').trim().toUpperCase() !== (raffle.title || '').trim().toUpperCase()) return false;
-    if (v.prizePosition === position) return true;
-    const desc = (v.description || '').trim();
-    const matchPos = desc.match(/^(\d+)º/);
-    if (matchPos && parseInt(matchPos[1], 10) === position) return true;
-    if (desc.includes(`Cota #${item.num}`)) return true;
-    return false;
+  // ANTI-DUPLICAÇÃO: Procura se já existe um registro desta mesma colocação nesta ação em Vales e Prêmios
+  // (NUNCA casar por Cota # — evita colisão de prefixo #3/#38 ou #4/#40 e permite que a mesma cota ganhe mais de um prêmio)
+  if (!Array.isArray(appData.valesAndPrizes)) appData.valesAndPrizes = [];
+  const targetRaffleRefNorm = normalizeRaffleRefKey(raffle.title);
+  let existingIndex = -1;
+  let bestPriority = -Infinity;
+  appData.valesAndPrizes.forEach((v, idx) => {
+    if (!v) return;
+    if (normalizeRaffleRefKey(v.raffleRef) !== targetRaffleRefNorm) return;
+    if (extractValePrizePosition(v) !== position) return;
+    const prio = getValeCanonicalPriority(v);
+    if (prio > bestPriority) {
+      bestPriority = prio;
+      existingIndex = idx;
+    }
   });
 
   let targetValeEntry;
@@ -3035,15 +3128,17 @@ async function assignPrizeWinner() {
       targetValeEntry.currentBalance = initialAmount;
     }
     targetValeEntry.description = `${position}º Lugar - ${prizeDesc} (Cota #${item.num})`;
-    if (targetValeEntry.status !== 'delivered' && targetValeEntry.status !== 'scheduled') {
+    if (targetValeEntry.status !== 'delivered' && targetValeEntry.status !== 'scheduled' && targetValeEntry.status !== 'completed') {
       targetValeEntry.status = entryStatus;
+      targetValeEntry.notes = entryNotes;
+    } else if (!targetValeEntry.notes) {
+      targetValeEntry.notes = entryNotes;
     }
-    targetValeEntry.notes = entryNotes;
     targetValeEntry.prizePosition = position;
   } else {
     // NOVO REGISTRO
     targetValeEntry = {
-      id: "vp-" + Date.now(),
+      id: "vp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
       customerName: winnerName,
       customerPhone: "",
       type: entryType,
@@ -3061,14 +3156,12 @@ async function assignPrizeWinner() {
     appData.valesAndPrizes.unshift(targetValeEntry);
   }
 
-  // Limpeza de segurança: remove quaisquer registros duplicados residuais para este mesmo prêmio nesta rifa
+  // Limpeza de segurança: remove quaisquer registros duplicados residuais para esta mesma colocação nesta rifa
   const duplicateIdsToRemove = [];
   appData.valesAndPrizes = appData.valesAndPrizes.filter(v => {
-    if (v.id === targetValeEntry.id) return true;
-    if ((v.raffleRef || '').trim().toUpperCase() === (raffle.title || '').trim().toUpperCase()) {
-      const desc = (v.description || '').trim();
-      const matchPos = desc.match(/^(\d+)º/);
-      if (matchPos && parseInt(matchPos[1], 10) === position) {
+    if (!v || v.id === targetValeEntry.id) return true;
+    if (normalizeRaffleRefKey(v.raffleRef) === targetRaffleRefNorm) {
+      if (extractValePrizePosition(v) === position) {
         duplicateIdsToRemove.push(v.id);
         return false;
       }
@@ -4010,7 +4103,7 @@ async function saveEditedValePrize() {
     await removeLinkedFishingBookings(item.id, oldName);
   } else if (newChoice === "delivered") {
     item.status = "delivered";
-    item.deliveredAt = item.deliveredAt || new Date().toISOString();
+    item.deliveredAt = item.deliveredAt || getLocalDateStr();
     if (oldStatus !== "scheduled") {
       await removeLinkedFishingBookings(item.id, oldName);
     }

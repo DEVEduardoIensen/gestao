@@ -1,6 +1,6 @@
 /**
  * Eldorado Pesca & Lake - Progressive Web App Service Worker
- * Versão 2.9.11 — Cache do App Shell + W3C Background Sync API
+ * Versão 2.9.18 — Cache do App Shell + W3C Background Sync API
  * Sincronização autônoma em segundo plano via Wi-Fi/dados móveis com blindagem de autenticação,
  * sincronização completa de raffle_prizes, cotas e resolução de conflitos.
  */
@@ -11,7 +11,7 @@ try {
   console.warn('[Service Worker] normalize_raffle.js carregado inline/fallback');
 }
 
-const CACHE_NAME = 'eldorado-pwa-v2.9.17';
+const CACHE_NAME = 'eldorado-pwa-v2.9.18';
 
 // Configurações do Supabase para background dispatch direto do Service Worker
 const SUPABASE_URL = 'https://tfttmfbfzyymuwiwpxyw.supabase.co';
@@ -46,13 +46,14 @@ const APP_SHELL_ASSETS = [
   './icon-web.svg'
 ];
 
-// Instalação: baixa os arquivos essenciais e ativa imediatamente
+// Instalação: baixa os arquivos essenciais sem usar cache HTTP obsoleto e ativa imediatamente
 self.addEventListener('install', (event) => {
   console.log('[Service Worker] Instalando versão:', CACHE_NAME);
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       console.log('[Service Worker] Pré-cache de assets essenciais concluído');
-      return cache.addAll(APP_SHELL_ASSETS);
+      const freshRequests = APP_SHELL_ASSETS.map((assetUrl) => new Request(assetUrl, { cache: 'reload' }));
+      return cache.addAll(freshRequests);
     })
   );
   self.skipWaiting();

@@ -142,7 +142,17 @@ const server = http.createServer((req, res) => {
   // POST /api/raffles/winner - Definir ganhador de um prêmio e sincronizar com Vales & Prêmios
   if (req.method === 'POST' && pathname === '/api/raffles/winner') {
     readJsonBody(req, (err, body) => {
-      if (err || !body.raffleId || !body.num || !body.position) {
+      const parseStrictPositiveInt = (val) => {
+        if (typeof val === 'number') return Number.isInteger(val) && val > 0 ? val : NaN;
+        if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+          const n = Number(val.trim());
+          return Number.isSafeInteger(n) && n > 0 ? n : NaN;
+        }
+        return NaN;
+      };
+      const parsedNum = (body && typeof body === 'object') ? parseStrictPositiveInt(body.num) : NaN;
+      const parsedPosition = (body && typeof body === 'object') ? parseStrictPositiveInt(body.position) : NaN;
+      if (err || !body || typeof body !== 'object' || !body.raffleId || isNaN(parsedNum) || isNaN(parsedPosition)) {
         sendJson(res, 400, { error: 'Invalid parameters' });
         return;
       }
@@ -159,10 +169,10 @@ const server = http.createServer((req, res) => {
           SET winner_number = ?, winner_name = ?
           WHERE raffle_id = ? AND position = ?
         `);
-        updatePrize.run(body.num, body.winnerName || '', body.raffleId, body.position);
+        updatePrize.run(parsedNum, body.winnerName || '', body.raffleId, parsedPosition);
 
         // 2. Extração inteligente e universal de tipo de prêmio e valor de vale (baseado em R$ e palavras-chave)
-        const prizeDesc = (body.prizeDescription || `${body.position}º Prêmio`).trim();
+        const prizeDesc = (body.prizeDescription || `${parsedPosition}º Prêmio`).trim();
         const descUpper = prizeDesc.toUpperCase();
         const hasOu = /\bOU\b/i.test(descUpper);
         const hasVale = /VALE|VALE-COMPRAS|VALE COMPRAS|HAVER|CRÉDITO|CREDITO/i.test(descUpper);
@@ -246,36 +256,63 @@ const server = http.createServer((req, res) => {
           prizeNotes = "Aguardando retirada do prêmio físico na loja";
         }
 
-        // Verifica se já existe um vale/prêmio deste mesmo prêmio/posição ou cota nesta ação
-        const existingVale = db.prepare(`
-          SELECT id, status FROM vales_prizes 
-          WHERE raffle_ref = ? AND (description LIKE ? OR description LIKE ?)
-        `).get(raffleTitle, `${body.position}º Lugar%`, `%(Cota #${body.num})%`);
+        // Verifica se já existe um vale/prêmio desta mesma colocação nesta ação
+        // (NUNCA casar por Cota # — evita colisão de prefixo #3/#38 ou #4/#40 e permite que a mesma cota ganhe mais de um prêmio)
+        const normalizeRaffleRefKey = (ref) => String(ref || '').trim().toUpperCase().replace(/[º°]/g, '°').replace(/\s+/g, ' ');
+        const normalizedRaffleTitle = normalizeRaffleRefKey(raffleTitle);
+        const allVales = db.prepare(`
+          SELECT vp.id, vp.status, vp.raffle_ref, vp.description, vp.delivered_at, vp.exchanged_item, vp.customer_phone,
+                 (SELECT COUNT(*) FROM vale_transactions vt WHERE vt.vale_id = vp.id) AS tx_count
+          FROM vales_prizes vp
+          ORDER BY vp.created_at DESC, vp.id DESC
+        `).all();
+        const matchingPositionVales = allVales.filter(v => {
+          if (normalizeRaffleRefKey(v.raffle_ref) !== normalizedRaffleTitle) return false;
+          const desc = (v.description || '').trim();
+          const matchPos = desc.match(/^(\d+)\s*[º°]/);
+          return matchPos && parseInt(matchPos[1], 10) === parsedPosition;
+        });
+        const getPriority = (v) => {
+          let score = 0;
+          if (v.status === 'delivered' || v.status === 'completed' || v.status === 'scheduled') score += 100;
+          else if (v.status === 'active' || v.status === 'pending_schedule') score += 50;
+          if (v.delivered_at) score += 20;
+          if (v.exchanged_item) score += 20;
+          if ((v.tx_count || 0) > 0) score += 30 + (v.tx_count || 0);
+          if (v.customer_phone) score += 5;
+          return score;
+        };
+        matchingPositionVales.sort((a, b) => getPriority(b) - getPriority(a));
+        const existingVale = matchingPositionVales[0] || null;
 
         let valeId;
         if (existingVale) {
           valeId = existingVale.id;
+          const spentRow = db.prepare('SELECT COALESCE(SUM(amount), 0) AS spent FROM vale_transactions WHERE vale_id = ?').get(valeId);
+          const spent = spentRow ? (parseFloat(spentRow.spent) || 0) : 0;
+          const updatedBalance = Math.max(0, initialAmount - spent);
           const updateVale = db.prepare(`
             UPDATE vales_prizes 
             SET customer_name = ?, customer_phone = COALESCE(NULLIF(?, ''), customer_phone),
-                type = ?, initial_amount = ?, current_balance = ?, description = ?,
-                status = CASE WHEN status IN ('delivered', 'scheduled') THEN status ELSE ? END,
-                notes = ?
+                type = ?, raffle_ref = ?, initial_amount = ?, current_balance = ?, description = ?,
+                status = CASE WHEN status IN ('delivered', 'scheduled', 'completed') THEN status ELSE ? END,
+                notes = CASE WHEN status IN ('delivered', 'scheduled', 'completed') AND COALESCE(notes, '') != '' THEN notes ELSE ? END
             WHERE id = ?
           `);
           updateVale.run(
-            body.winnerName || `Cota #${body.num}`,
+            body.winnerName || `Cota #${parsedNum}`,
             body.customerPhone || '',
             prizeType,
+            raffleTitle,
             initialAmount,
-            initialAmount,
-            `${body.position}º Lugar - ${prizeDesc} (Cota #${body.num})`,
+            updatedBalance,
+            `${parsedPosition}º Lugar - ${prizeDesc} (Cota #${parsedNum})`,
             prizeStatus,
             prizeNotes,
             valeId
           );
         } else {
-          valeId = 'vp-' + Date.now();
+          valeId = 'vp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
           const insertVale = db.prepare(`
             INSERT INTO vales_prizes (id, customer_name, customer_phone, type, raffle_ref, date_won, initial_amount, current_balance, description, status, delivered_at, notes, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -283,14 +320,14 @@ const server = http.createServer((req, res) => {
 
           insertVale.run(
             valeId,
-            body.winnerName || `Cota #${body.num}`,
+            body.winnerName || `Cota #${parsedNum}`,
             body.customerPhone || '',
             prizeType,
             raffleTitle,
             getLocalDateStr(),
             initialAmount,
             initialAmount,
-            `${body.position}º Lugar - ${prizeDesc} (Cota #${body.num})`,
+            `${parsedPosition}º Lugar - ${prizeDesc} (Cota #${parsedNum})`,
             prizeStatus,
             null,
             prizeNotes,
@@ -298,11 +335,13 @@ const server = http.createServer((req, res) => {
           );
         }
 
-        // Limpeza de segurança: remove quaisquer registros duplicados residuais para esta mesma posição e ação
-        db.prepare(`
-          DELETE FROM vales_prizes 
-          WHERE raffle_ref = ? AND id != ? AND description LIKE ?
-        `).run(raffleTitle, valeId, `${body.position}º Lugar%`);
+        // Limpeza de segurança: remove quaisquer registros duplicados residuais para esta mesma colocação e ação
+        const deleteDupStmt = db.prepare('DELETE FROM vales_prizes WHERE id = ?');
+        matchingPositionVales.forEach(v => {
+          if (v.id !== valeId) {
+            deleteDupStmt.run(v.id);
+          }
+        });
 
         db.exec('COMMIT;');
         createAutoBackupSnapshot();
@@ -1287,12 +1326,14 @@ function readJsonBody(req, callback) {
     }
   });
   req.on('end', () => {
+    let parsed;
     try {
-      const parsed = body ? JSON.parse(body) : {};
-      callback(null, parsed);
+      parsed = body ? JSON.parse(body) : {};
     } catch (e) {
       callback(e, null);
+      return;
     }
+    callback(null, parsed);
   });
 }
 

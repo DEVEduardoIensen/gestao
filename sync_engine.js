@@ -211,9 +211,27 @@ class SyncEngine {
     }
   }
 
+  _persistRealtimeAppData(orgId) {
+    if (!window.appData || !orgId) return;
+    if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
+    try {
+      const str = typeof window.serializeAppDataForLocalStorage === 'function'
+        ? window.serializeAppDataForLocalStorage(window.appData)
+        : JSON.stringify(window.appData);
+      localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, str);
+    } catch (e) {}
+  }
+
   async handleRealtimePayload(payload) {
     const { table, eventType, new: newRec } = payload;
     if (!window.appData) return;
+
+    const defaultOrgId = (typeof SUPABASE_CONFIG !== 'undefined' ? SUPABASE_CONFIG.DEFAULT_ORG_ID : null);
+    const activeOrgId = (window.authManager && window.authManager.getOrganizationId()) || localStorage.getItem('ELDORADO_ACTIVE_ORG_ID') || defaultOrgId;
+    const payloadOrgId = newRec?.organization_id || payload.old?.organization_id || null;
+    if (payloadOrgId && activeOrgId && String(payloadOrgId) !== String(activeOrgId)) {
+      return;
+    }
 
     // Se for atualização pontual de cota da rifa
     if (table === 'raffle_numbers' && newRec) {
@@ -404,8 +422,7 @@ class SyncEngine {
         }
       }
 
-      if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
-      try { localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, JSON.stringify(window.appData)); } catch (e) {}
+      this._persistRealtimeAppData(orgId);
       if (typeof window.renderAll === 'function') window.renderAll();
       if (typeof window.updateAdminRafflesProfitCard === 'function') window.updateAdminRafflesProfitCard(true);
       return;
@@ -417,6 +434,22 @@ class SyncEngine {
       const orgId = (window.authManager && window.authManager.getOrganizationId()) || localStorage.getItem('ELDORADO_ACTIVE_ORG_ID') || defaultOrgId;
       if (!window.appData.valesAndPrizes) window.appData.valesAndPrizes = [];
       const targetId = String(payload.old?.id || newRec?.id || '');
+
+      // Protege contra sobrescrita/ressurreição de registros com alteração local pendente na Outbox
+      if (window.localDB && targetId) {
+        try {
+          const pending = await window.localDB.getPendingOperations(orgId);
+          const hasPendingValeOp = (pending || []).some(op =>
+            op &&
+            (op.type === 'CREATE_VALE' || op.type === 'UPDATE_VALE' || op.type === 'DELETE_VALE') &&
+            String(op.payload?.id || op.recordId || '') === targetId
+          );
+          if (hasPendingValeOp) {
+            console.log('[Realtime] Ignorando payload remoto de vales_prizes com operação pendente na Outbox:', targetId);
+            return;
+          }
+        } catch (e) {}
+      }
 
       if (eventType === 'DELETE') {
         window.appData.valesAndPrizes = window.appData.valesAndPrizes.filter(v => String(v.id) !== targetId);
@@ -434,6 +467,10 @@ class SyncEngine {
           status: newRec.status,
           deliveredAt: newRec.delivered_at,
           notes: newRec.notes,
+          exchangedItem: newRec.exchanged_item,
+          differencePaid: parseFloat(newRec.difference_paid) || 0,
+          exchangeNotes: newRec.exchange_notes,
+          exchangedAt: newRec.exchanged_at,
           transactions: []
         };
         const idx = window.appData.valesAndPrizes.findIndex(v => String(v.id) === targetId);
@@ -444,9 +481,9 @@ class SyncEngine {
           window.appData.valesAndPrizes.unshift(item);
         }
       }
-      if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
-      try { localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, JSON.stringify(window.appData)); } catch (e) {}
+      this._persistRealtimeAppData(orgId);
       if (typeof window.renderValesView === 'function') window.renderValesView();
+      if (typeof window.updateGlobalStats === 'function') window.updateGlobalStats();
       return;
     }
 
@@ -464,23 +501,39 @@ class SyncEngine {
           id: newRec.id,
           clientName: newRec.client_name,
           clientPhone: newRec.client_phone,
+          bookingType: newRec.booking_type,
+          raffleRef: newRec.raffle_ref,
+          prizeId: newRec.prize_id,
           startDate: newRec.start_date,
           endDate: newRec.end_date,
+          dates: newRec.dates,
+          totalDays: newRec.total_days,
+          raffleDays: newRec.raffle_days,
+          extraDays: newRec.extra_days,
+          packageName: newRec.package_name,
+          structureType: newRec.structure_type,
+          fishermenCount: newRec.fishermen_count,
+          boatsCount: newRec.boats_count,
+          kayaksCount: newRec.kayaks_count,
+          customStructure: newRec.custom_structure,
           totalAmount: parseFloat(newRec.total_amount) || 0,
           depositAmount: parseFloat(newRec.deposit_amount) || 0,
           remainingAmount: parseFloat(newRec.remaining_amount) || 0,
           paymentStatus: newRec.payment_status,
           paymentMethod: newRec.payment_method,
           notes: newRec.notes,
-          status: newRec.status
+          guideName: newRec.guide_name,
+          status: newRec.status,
+          createdAt: newRec.created_at
         };
         const idx = window.appData.fishingBookings.findIndex(f => String(f.id) === targetId);
         if (idx >= 0) window.appData.fishingBookings[idx] = item;
         else window.appData.fishingBookings.unshift(item);
       }
-      if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
-      try { localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, JSON.stringify(window.appData)); } catch (e) {}
-      if (typeof window.renderFishingView === 'function') window.renderFishingView();
+      this._persistRealtimeAppData(orgId);
+      if (typeof window.renderFishingAgendaView === 'function') window.renderFishingAgendaView();
+      else if (typeof window.renderFishingView === 'function') window.renderFishingView();
+      if (typeof window.updateGlobalStats === 'function') window.updateGlobalStats();
       return;
     }
 
@@ -500,20 +553,22 @@ class SyncEngine {
           clientPhone: newRec.client_phone,
           checkInDate: newRec.check_in_date,
           checkOutDate: newRec.check_out_date,
+          totalDays: newRec.total_days,
+          guestsCount: newRec.guests_count,
           totalAmount: parseFloat(newRec.total_amount) || 0,
           depositAmount: parseFloat(newRec.deposit_amount) || 0,
           remainingAmount: parseFloat(newRec.remaining_amount) || 0,
           paymentStatus: newRec.payment_status,
           paymentMethod: newRec.payment_method,
           notes: newRec.notes,
-          status: newRec.status
+          status: newRec.status,
+          createdAt: newRec.created_at
         };
         const idx = window.appData.ranchoBookings.findIndex(r => String(r.id) === targetId);
         if (idx >= 0) window.appData.ranchoBookings[idx] = item;
         else window.appData.ranchoBookings.unshift(item);
       }
-      if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
-      try { localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, JSON.stringify(window.appData)); } catch (e) {}
+      this._persistRealtimeAppData(orgId);
       if (typeof window.renderRanchoView === 'function') window.renderRanchoView();
       return;
     }
@@ -539,9 +594,9 @@ class SyncEngine {
         if (idx >= 0) window.appData.eduardoWorkDays[idx] = item;
         else window.appData.eduardoWorkDays.push(item);
       }
-      if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
-      try { localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, JSON.stringify(window.appData)); } catch (e) {}
-      if (typeof window.renderEduardoPontos === 'function') window.renderEduardoPontos();
+      this._persistRealtimeAppData(orgId);
+      if (typeof window.renderEduardoView === 'function') window.renderEduardoView();
+      else if (typeof window.renderEduardoPontos === 'function') window.renderEduardoPontos();
       return;
     }
 
@@ -555,8 +610,7 @@ class SyncEngine {
       }
       const defaultOrgId = (typeof SUPABASE_CONFIG !== 'undefined' ? SUPABASE_CONFIG.DEFAULT_ORG_ID : null);
       const orgId = (window.authManager && window.authManager.getOrganizationId()) || localStorage.getItem('ELDORADO_ACTIVE_ORG_ID') || defaultOrgId;
-      if (window.localDB) window.localDB.saveFullAppData(window.appData, orgId).catch(() => {});
-      try { localStorage.setItem("ELDORADO_PESCA_STORE_DATA_" + orgId, JSON.stringify(window.appData)); } catch (e) {}
+      this._persistRealtimeAppData(orgId);
       return;
     }
 
@@ -606,7 +660,40 @@ class SyncEngine {
     }
   }
 
-  // --- BUSCAR DADOS COMPLETOS DO SUPABASE PARA O TENANT (OTIMIZADO ANTI-EGRESS) ---
+  // Busca todas as linhas de uma tabela do Supabase paginando dinamicamente
+  // (evita corte silencioso por .limit(), por db-max-rows < pageSize do PostgREST ou por excesso de páginas)
+  async fetchAllRows(buildQuery, pageSize = 1000, maxPages = 50) {
+    const allRows = [];
+    let reachedEnd = false;
+    for (let page = 0; page < maxPages; page++) {
+      const from = allRows.length;
+      const to = from + pageSize - 1;
+      const { data, error, count } = await buildQuery().range(from, to);
+      if (error) {
+        return { data: null, error };
+      }
+      if (!Array.isArray(data) || data.length === 0) {
+        reachedEnd = true;
+        break;
+      }
+      allRows.push(...data);
+      if (typeof count === 'number' && Number.isFinite(count)) {
+        if (allRows.length >= count) {
+          reachedEnd = true;
+          break;
+        }
+      } else if (data.length < pageSize) {
+        reachedEnd = true;
+        break;
+      }
+    }
+    if (!reachedEnd) {
+      return { data: null, error: new Error(`Pagination limit exceeded (${maxPages} pages, ${allRows.length} rows fetched)`) };
+    }
+    return { data: allRows, error: null };
+  }
+
+  // --- BUSCAR DADOS COMPLETOS DO SUPABASE PARA O TENANT (OTIMIZADO ANTI-EGRESS SEM PERDA DE REGISTROS) ---
   async fetchRemoteData(orgId, force = false) {
     if (!window.supabaseClient || !this.isOnline || !orgId) return null;
 
@@ -628,36 +715,42 @@ class SyncEngine {
         { data: eduardoData, error: eErr }
       ] = await Promise.all([
         window.supabaseClient.from('settings').select('key, value').eq('organization_id', orgId).not('key', 'in', '("instagramPosts","boletos")'),
-        window.supabaseClient.from('raffles').select('*').eq('organization_id', orgId).order('created_at', { ascending: false }).limit(20),
-        window.supabaseClient.from('raffle_prizes').select('*').eq('organization_id', orgId).order('position', { ascending: true }),
-        window.supabaseClient.from('vales_prizes').select('*').eq('organization_id', orgId).order('created_at', { ascending: false }).limit(50),
-        window.supabaseClient.from('vale_transactions').select('*').eq('organization_id', orgId).order('date', { ascending: false }).limit(100),
-        window.supabaseClient.from('fishing_bookings').select('*').eq('organization_id', orgId).order('start_date', { ascending: false }).limit(100),
-        window.supabaseClient.from('rancho_bookings').select('*').eq('organization_id', orgId).order('check_in_date', { ascending: false }).limit(100),
-        window.supabaseClient.from('eduardo_work_days').select('*').eq('organization_id', orgId).limit(200)
+        this.fetchAllRows(() => window.supabaseClient.from('raffles').select('*', { count: 'exact' }).eq('organization_id', orgId).order('created_at', { ascending: false }).order('id', { ascending: false })),
+        this.fetchAllRows(() => window.supabaseClient.from('raffle_prizes').select('*', { count: 'exact' }).eq('organization_id', orgId).order('position', { ascending: true }).order('id', { ascending: true })),
+        this.fetchAllRows(() => window.supabaseClient.from('vales_prizes').select('*', { count: 'exact' }).eq('organization_id', orgId).order('created_at', { ascending: false }).order('id', { ascending: false })),
+        this.fetchAllRows(() => window.supabaseClient.from('vale_transactions').select('*', { count: 'exact' }).eq('organization_id', orgId).order('date', { ascending: false }).order('id', { ascending: false })),
+        this.fetchAllRows(() => window.supabaseClient.from('fishing_bookings').select('*', { count: 'exact' }).eq('organization_id', orgId).order('start_date', { ascending: false }).order('id', { ascending: false })),
+        this.fetchAllRows(() => window.supabaseClient.from('rancho_bookings').select('*', { count: 'exact' }).eq('organization_id', orgId).order('check_in_date', { ascending: false }).order('id', { ascending: false })),
+        this.fetchAllRows(() => window.supabaseClient.from('eduardo_work_days').select('*', { count: 'exact' }).eq('organization_id', orgId).order('date', { ascending: false }))
       ]);
 
-      if (sErr || rErr || rpErr || vErr || vtErr || fErr || raErr || eErr) {
-        console.warn('[SyncEngine] Erro parcial no fetchRemoteData:', { sErr, rErr, rpErr, vErr, vtErr, fErr, raErr, eErr });
-      }
-
-      // OTIMIZAÇÃO CRÍTICA: Puxa cotas APENAS das rifas ativas (em vez de 10.000 cotas históricas)
+      // OTIMIZAÇÃO CRÍTICA: Puxa cotas APENAS das rifas ativas (em vez de cotas históricas de rifas encerradas),
+      // mas paginando caso o total de cotas ativas ultrapasse 1000 linhas
       const activeRaffles = (rafflesData || []).filter(r => r.status === 'active' || !r.status);
       const activeRaffleIds = activeRaffles.map(r => r.id);
 
       let raffleNumbersData = [];
       let rnErr = null;
-      if (activeRaffleIds.length > 0) {
-        const { data: rnums, error: rnError } = await window.supabaseClient
-          .from('raffle_numbers')
-          .select('*')
-          .eq('organization_id', orgId)
-          .in('raffle_id', activeRaffleIds);
+      if (!rErr && activeRaffleIds.length > 0) {
+        const { data: rnums, error: rnError } = await this.fetchAllRows(() =>
+          window.supabaseClient
+            .from('raffle_numbers')
+            .select('*', { count: 'exact' })
+            .eq('organization_id', orgId)
+            .in('raffle_id', activeRaffleIds)
+            .order('raffle_id', { ascending: true })
+            .order('num', { ascending: true })
+        );
         raffleNumbersData = rnums || [];
         rnErr = rnError;
       }
 
-      this._lastRemoteFetch = Date.now();
+      const hasAnyError = !!(sErr || rErr || rpErr || rnErr || vErr || vtErr || fErr || raErr || eErr);
+      if (hasAnyError) {
+        console.warn('[SyncEngine] Erro parcial no fetchRemoteData:', { sErr, rErr, rpErr, rnErr, vErr, vtErr, fErr, raErr, eErr });
+      } else {
+        this._lastRemoteFetch = Date.now();
+      }
 
       // Monta objeto settings
       const settings = {};
@@ -674,9 +767,23 @@ class SyncEngine {
 
         if (r.status === 'completed' && existingRaffle && Array.isArray(existingRaffle.numbers) && existingRaffle.numbers.length > 0) {
           const prizesForThisRaffle = (rafflePrizesData || []).filter(p => String(p.raffle_id) === String(r.id));
-          return {
+          const mergedCompleted = {
             ...existingRaffle,
-            ...r,
+            id: r.id,
+            number: r.number,
+            title: r.title,
+            subtitle: r.subtitle,
+            pricePerNumber: parseFloat(r.price_per_number) || existingRaffle.pricePerNumber || 25,
+            totalNumbers: r.total_numbers || existingRaffle.totalNumbers || 60,
+            reservationTimeoutHours: r.reservation_timeout_hours || existingRaffle.reservationTimeoutHours || 24,
+            pixKey: r.pix_key !== undefined ? r.pix_key : existingRaffle.pixKey,
+            pixOwner: r.pix_owner !== undefined ? r.pix_owner : existingRaffle.pixOwner,
+            shippingNote: r.shipping_note !== undefined ? r.shipping_note : existingRaffle.shippingNote,
+            liveDrawNote: r.live_draw_note !== undefined ? r.live_draw_note : existingRaffle.liveDrawNote,
+            privateContact: r.private_contact !== undefined ? r.private_contact : existingRaffle.privateContact,
+            rules: r.rules !== undefined ? r.rules : existingRaffle.rules,
+            status: r.status,
+            createdAt: r.created_at || existingRaffle.createdAt,
             prizes: prizesForThisRaffle.length > 0 ? prizesForThisRaffle.map(p => ({ 
               position: p.position,
               description: p.description,
@@ -685,6 +792,7 @@ class SyncEngine {
             })) : (existingRaffle.prizes || []),
             numbers: existingRaffle.numbers
           };
+          return (typeof normalizeRaffle === 'function') ? normalizeRaffle(mergedCompleted) : mergedCompleted;
         }
 
         const numberMap = new Map();
@@ -742,16 +850,27 @@ class SyncEngine {
         return (typeof normalizeRaffle === 'function') ? normalizeRaffle(rawRaffle) : rawRaffle;
       });
 
-      // Vales & Prêmios com suas transações
+      // Vales & Prêmios com suas transações (preserva transações locais caso somente vale_transactions falhe)
+      const localTxByValeId = new Map();
+      if (vtErr && typeof window !== 'undefined' && window.appData && Array.isArray(window.appData.valesAndPrizes)) {
+        window.appData.valesAndPrizes.forEach(v => {
+          if (v && v.id && Array.isArray(v.transactions)) {
+            localTxByValeId.set(String(v.id), v.transactions);
+          }
+        });
+      }
+
       const valesAndPrizes = (valesData || []).map(v => {
-        const txs = (valeTxData || []).filter(t => t.vale_id === v.id).map(t => ({
-          id: t.id,
-          date: t.date,
-          item: t.item,
-          amount: parseFloat(t.amount) || 0,
-          remainingBalance: parseFloat(t.remaining_balance) || 0,
-          registeredBy: t.registered_by
-        }));
+        const txs = vtErr
+          ? (localTxByValeId.get(String(v.id)) || [])
+          : (valeTxData || []).filter(t => t.vale_id === v.id).map(t => ({
+              id: t.id,
+              date: t.date,
+              item: t.item,
+              amount: parseFloat(t.amount) || 0,
+              remainingBalance: parseFloat(t.remaining_balance) || 0,
+              registeredBy: t.registered_by
+            }));
 
         return {
           id: v.id,
@@ -833,14 +952,17 @@ class SyncEngine {
         notes: d.notes
       }));
 
-      return {
-        settings: Object.keys(settings).length > 0 ? settings : null,
-        raffles: raffles.length > 0 ? raffles : null,
-        valesAndPrizes: valesAndPrizes.length > 0 ? valesAndPrizes : null,
-        fishingBookings: fishingBookings.length > 0 ? fishingBookings : null,
-        ranchoBookings: ranchoBookings.length > 0 ? ranchoBookings : null,
-        eduardoWorkDays: eduardoWorkDays.length > 0 ? eduardoWorkDays : null
+      const result = {
+        settings: (!sErr && Object.keys(settings).length > 0) ? settings : undefined,
+        raffles: (!rErr && !rpErr && !rnErr) ? raffles : undefined,
+        valesAndPrizes: !vErr ? valesAndPrizes : undefined,
+        fishingBookings: !fErr ? fishingBookings : undefined,
+        ranchoBookings: !raErr ? ranchoBookings : undefined,
+        eduardoWorkDays: !eErr ? eduardoWorkDays : undefined
       };
+
+      const hasAnyData = Object.values(result).some(v => v !== undefined);
+      return hasAnyData ? result : null;
     } catch (err) {
       console.warn('[SyncEngine] Erro ao buscar dados do Supabase:', err);
       return null;
